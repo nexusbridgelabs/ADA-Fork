@@ -8,7 +8,8 @@ if sys.platform == 'win32':
 
 import socketio
 import uvicorn
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
 import asyncio
 import threading
 import sys
@@ -16,6 +17,7 @@ import os
 import json
 from datetime import datetime
 from pathlib import Path
+from typing import List, Optional
 
 
 
@@ -25,11 +27,22 @@ sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 import ada
 from authenticator import FaceAuthenticator
 from kasa_agent import KasaAgent
+from project_manager import ProjectManager
+from business_agent import BusinessAgent
+from pydantic import BaseModel, Field
 
 # Create a Socket.IO server
 sio = socketio.AsyncServer(async_mode='asgi', cors_allowed_origins='*')
 app = FastAPI()
 app_socketio = socketio.ASGIApp(sio, app)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 import signal
 
@@ -108,6 +121,71 @@ authenticator = None
 kasa_agent = KasaAgent(known_devices=SETTINGS.get("kasa_devices"))
 # tool_permissions is now SETTINGS["tool_permissions"]
 
+# Business project state
+workspace_root = Path(__file__).resolve().parent.parent
+project_manager = ProjectManager(workspace_root)
+business_agent = BusinessAgent(project_manager)
+
+
+# --- Request Models ---
+class ProjectCreate(BaseModel):
+    name: str
+    scope: Optional[str] = None
+    status: Optional[str] = None
+    repo_url: Optional[str] = None
+    guidelines: Optional[List[str]] = None
+    tags: Optional[List[str]] = None
+
+
+class ProjectSwitch(BaseModel):
+    name: str
+
+
+class TaskCreate(BaseModel):
+    title: str
+    status: Optional[str] = "todo"
+    owner: Optional[str] = None
+    due_date: Optional[str] = None
+    tags: Optional[List[str]] = None
+    notes: Optional[str] = None
+    project: Optional[str] = None
+
+
+class TaskUpdate(BaseModel):
+    title: Optional[str] = None
+    status: Optional[str] = None
+    owner: Optional[str] = None
+    due_date: Optional[str] = None
+    tags: Optional[List[str]] = None
+    notes: Optional[str] = None
+    project: Optional[str] = None
+
+
+class ResourceCreate(BaseModel):
+    title: str
+    link: str
+    type: Optional[str] = "link"
+    note: Optional[str] = None
+    project: Optional[str] = None
+
+
+class JournalCreate(BaseModel):
+    entry: str = Field(..., min_length=1)
+    tags: Optional[List[str]] = None
+    project: Optional[str] = None
+
+
+class MetaUpdate(BaseModel):
+    repo_url: Optional[str] = None
+    scope: Optional[str] = None
+    status: Optional[str] = None
+    guidelines: Optional[List[str]] = None
+    tags: Optional[List[str]] = None
+
+
+class GitAction(BaseModel):
+    project: Optional[str] = None
+
 @app.on_event("startup")
 async def startup_event():
     import sys
@@ -127,6 +205,124 @@ async def startup_event():
 @app.get("/status")
 async def status():
     return {"status": "running", "service": "A.D.A Backend"}
+
+
+@app.get("/projects")
+async def get_projects():
+    return business_agent.list_projects()
+
+
+@app.post("/projects")
+async def create_project(payload: ProjectCreate):
+    result = business_agent.create_project(
+        payload.name,
+        meta={
+            "scope": payload.scope,
+            "status": payload.status,
+            "repo_url": payload.repo_url,
+            "guidelines": payload.guidelines,
+            "tags": payload.tags,
+        },
+    )
+    return result
+
+
+@app.post("/projects/switch")
+async def switch_project(payload: ProjectSwitch):
+    return business_agent.switch_project(payload.name)
+
+
+@app.get("/dashboard")
+async def dashboard():
+    return business_agent.dashboard()
+
+
+@app.get("/projects/{name}/dashboard")
+async def dashboard_for_project(name: str):
+    return business_agent.dashboard(project=name)
+
+
+@app.get("/projects/{name}/tasks")
+async def list_tasks(name: str):
+    return {"tasks": project_manager.list_tasks(name=name)}
+
+
+@app.post("/tasks")
+async def add_task(payload: TaskCreate):
+    return business_agent.add_task(
+        payload.title,
+        status=payload.status or "todo",
+        owner=payload.owner,
+        due_date=payload.due_date,
+        tags=payload.tags,
+        notes=payload.notes,
+        project=payload.project,
+    )
+
+
+@app.patch("/tasks/{task_id}")
+async def update_task(task_id: str, payload: TaskUpdate):
+    updated = business_agent.update_task(task_id, updates=payload.dict(exclude_none=True), project=payload.project)
+    if not updated.get("task"):
+        raise HTTPException(status_code=404, detail="Task not found")
+    return updated
+
+
+@app.get("/projects/{name}/resources")
+async def list_resources(name: str):
+    return {"resources": project_manager.list_resources(name=name)}
+
+
+@app.post("/resources")
+async def add_resource(payload: ResourceCreate):
+    return business_agent.add_resource(
+        payload.title,
+        payload.link,
+        resource_type=payload.type or "link",
+        note=payload.note,
+        project=payload.project,
+    )
+
+
+@app.post("/journal")
+async def add_journal(payload: JournalCreate):
+    return business_agent.add_journal_entry(payload.entry, tags=payload.tags, project=payload.project)
+
+
+@app.get("/journal")
+async def list_journal(limit: int = 20, project: Optional[str] = None):
+    return {"entries": project_manager.list_journal_entries(limit=limit, name=project)}
+
+
+@app.patch("/projects/meta")
+async def update_meta(payload: MetaUpdate):
+    return business_agent.update_meta(payload.dict(exclude_none=True))
+
+
+@app.post("/git/status")
+async def git_status(payload: GitAction):
+    repo_path = project_manager.get_repo_path(name=payload.project)
+    if not repo_path:
+        raise HTTPException(status_code=400, detail="No local repo_path set in project meta.repo_url.")
+    import subprocess
+    try:
+        status = subprocess.run(["git", "-C", str(repo_path), "status", "-sb"], capture_output=True, text=True, check=True)
+        return {"result": status.stdout.strip() or "Clean."}
+    except subprocess.CalledProcessError as e:
+        raise HTTPException(status_code=500, detail=e.stderr or e.stdout or "git status failed")
+
+
+@app.post("/git/pull")
+async def git_pull(payload: GitAction):
+    repo_path = project_manager.get_repo_path(name=payload.project)
+    if not repo_path:
+        raise HTTPException(status_code=400, detail="No local repo_path set in project meta.repo_url.")
+    import subprocess
+    try:
+        status = subprocess.run(["git", "-C", str(repo_path), "pull"], capture_output=True, text=True, check=True)
+        return {"result": status.stdout.strip() or "Pull completed."}
+    except subprocess.CalledProcessError as e:
+        raise HTTPException(status_code=500, detail=e.stderr or e.stdout or "git pull failed")
 
 @sio.event
 async def connect(sid, environ):
